@@ -22,8 +22,6 @@ Depends:
  ${shlibs:Depends},
  ${misc:Depends},
  xclip,
- xdotool,
- xinput,
  x11-xserver-utils
 Static-Built-Using: ${misc:Static-Built-Using}
 Description: Linux client compatible with PowerToys Mouse Without Borders

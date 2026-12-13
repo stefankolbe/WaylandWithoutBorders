@@ -3,6 +3,8 @@ package network
 
 import (
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -36,10 +38,14 @@ type ClipboardHandler interface {
 
 // Handler processes incoming MWB packets and injects input events.
 type Handler struct {
-	Mouse       MouseDevice
-	Keyboard    KeyboardDevice
-	Clipboard   ClipboardHandler // optional clipboard handler
-	OnActivated func()           // called when remote sends MachineSwitched
+	Mouse     MouseDevice
+	Keyboard  KeyboardDevice
+	Clipboard ClipboardHandler // optional clipboard handler
+	// OnBecameActive is called for either accepted activation packet. MWB can
+	// return the cursor with MachineSwitched or NextMachine depending on screen
+	// topology and connection direction; clipboard activation needs both.
+	OnBecameActive func()
+	OnActivated    func() // called when remote sends MachineSwitched
 	// ShouldActivate optionally rejects MachineSwitched packets from the wrong edge.
 	ShouldActivate func() bool
 	OnReclaimed    func() // called when server sends NextMachine from the shared edge
@@ -56,6 +62,8 @@ type Handler struct {
 	pendingCtrl     bool
 	pendingCtrlCode uint16
 	suppressCtrlUp  bool
+	heldKeys        map[uint16]struct{}
+	heldButtons     map[uint16]struct{}
 	// inbound cursor tracking (single-goroutine receive loop, no lock needed)
 	inX, inY         int32 // current injected absolute position (0-65535)
 	lastInX, lastInY int32 // last absolute position reported by the remote
@@ -64,7 +72,7 @@ type Handler struct {
 
 // HandlePacket dispatches a packet to the appropriate handler.
 func (h *Handler) HandlePacket(pkt *protocol.Packet) {
-	if pkt.Type != protocol.Keyboard {
+	if pkt.Type != protocol.Keyboard && pkt.Type != protocol.HideMouse {
 		if err := h.flushPendingCtrl(); err != nil {
 			slog.Error("keyboard input error", "err", err)
 		}
@@ -84,16 +92,24 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 		h.ActivatedAt = &now
 		h.inSeeded = false // reseed inbound tracker so the entry move snaps, not scales
 		// Clear any key stuck down from a prior session before this one starts.
-		h.releaseAllKeys()
+		// Release-only: ActivatedAt was just set and must survive this.
+		if err := h.releaseHeldInput(); err != nil {
+			slog.Error("release stuck input on activation", "err", err)
+		}
+		if h.OnBecameActive != nil {
+			h.OnBecameActive()
+		}
 		if h.OnActivated != nil {
 			h.OnActivated()
 		}
 	case protocol.HideMouse:
 		slog.Debug("HideMouse received — cursor leaving us", "src", pkt.Src)
-		// Cursor is leaving us: release held keys now, because any key-up will
+		// Cursor is leaving us: release held input now, because any key-up will
 		// happen on the remote and never reach us (mirrors MWB's ReleaseAllKeys
 		// on HideMouse). Without this, a held modifier stays stuck down.
-		h.releaseAllKeys()
+		if err := h.ResetInput(); err != nil {
+			slog.Error("release input on cursor departure", "err", err)
+		}
 	case protocol.NextMachine:
 		if h.ShouldReclaim != nil && !h.ShouldReclaim(pkt.Mouse.X, pkt.Mouse.Y, pkt.Mouse.WheelDelta) {
 			slog.Debug("NextMachine ignored — requested landing point is not on our shared edge",
@@ -104,6 +120,9 @@ func (h *Handler) HandlePacket(pkt *protocol.Packet) {
 			"src", pkt.Src, "des", pkt.Des, "targetID", pkt.Mouse.WheelDelta,
 			"requestX", pkt.Mouse.X, "requestY", pkt.Mouse.Y)
 		// Server's cursor hit the edge shared with us — reclaim local control.
+		if h.OnBecameActive != nil {
+			h.OnBecameActive()
+		}
 		if h.OnReclaimed != nil {
 			h.OnReclaimed()
 		}
@@ -139,27 +158,27 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 		err = h.moveInbound(md.X, md.Y)
 	case protocol.WM_LBUTTONDOWN:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_LEFT)
+			err = h.buttonDown(input.BTN_LEFT)
 		}
 	case protocol.WM_LBUTTONUP:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_LEFT)
+			err = h.buttonUp(input.BTN_LEFT)
 		}
 	case protocol.WM_RBUTTONDOWN:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_RIGHT)
+			err = h.buttonDown(input.BTN_RIGHT)
 		}
 	case protocol.WM_RBUTTONUP:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_RIGHT)
+			err = h.buttonUp(input.BTN_RIGHT)
 		}
 	case protocol.WM_MBUTTONDOWN:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonDown(input.BTN_MIDDLE)
+			err = h.buttonDown(input.BTN_MIDDLE)
 		}
 	case protocol.WM_MBUTTONUP:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
-			err = h.Mouse.ButtonUp(input.BTN_MIDDLE)
+			err = h.buttonUp(input.BTN_MIDDLE)
 		}
 	case protocol.WM_XBUTTONDOWN:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
@@ -168,7 +187,7 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 			if md.WheelDelta == 2 {
 				btn = input.BTN_EXTRA
 			}
-			err = h.Mouse.ButtonDown(btn)
+			err = h.buttonDown(btn)
 		}
 	case protocol.WM_XBUTTONUP:
 		if err = h.moveInbound(md.X, md.Y); err == nil {
@@ -176,7 +195,7 @@ func (h *Handler) handleMouse(pkt *protocol.Packet) {
 			if md.WheelDelta == 2 {
 				btn = input.BTN_EXTRA
 			}
-			err = h.Mouse.ButtonUp(btn)
+			err = h.buttonUp(btn)
 		}
 	case protocol.WM_MOUSEWHEEL:
 		delta := md.WheelDelta / 120
@@ -250,24 +269,6 @@ func clamp65535(v int32) int32 {
 	return v
 }
 
-// ReleaseHeldKeys lifts any keys currently held on the virtual keyboard. Called
-// from the connection loop on disconnect so a dropped link doesn't strand a
-// modifier down.
-func (h *Handler) ReleaseHeldKeys() { h.releaseAllKeys() }
-
-func (h *Handler) releaseAllKeys() {
-	// Drop any half-built AltGr chord so a transition mid-chord can't inject a
-	// phantom Ctrl on the next keypress (ReleaseAll below lifts the real keys).
-	h.pendingCtrl = false
-	h.suppressCtrlUp = false
-	if h.Keyboard == nil {
-		return
-	}
-	if err := h.Keyboard.ReleaseAll(); err != nil {
-		slog.Debug("release all keys failed", "err", err)
-	}
-}
-
 func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
 	kd := pkt.Keyboard
 	keyCode, ok := h.keyCodeForPacket(kd)
@@ -285,9 +286,9 @@ func (h *Handler) handleKeyboard(pkt *protocol.Packet) {
 	}
 	var err error
 	if isUp {
-		err = h.Keyboard.KeyUp(keyCode)
+		err = h.keyUp(keyCode)
 	} else {
-		err = h.Keyboard.KeyDown(keyCode)
+		err = h.keyDown(keyCode)
 	}
 	if err != nil {
 		slog.Error("keyboard input error", "err", err)
@@ -299,7 +300,81 @@ func (h *Handler) flushPendingCtrl() error {
 		return nil
 	}
 	h.pendingCtrl = false
-	return h.Keyboard.KeyDown(h.pendingCtrlCode)
+	return h.keyDown(h.pendingCtrlCode)
+}
+
+func (h *Handler) keyDown(code uint16) error {
+	if h.heldKeys == nil {
+		h.heldKeys = make(map[uint16]struct{})
+	}
+	// A failed SYN_REPORT can leave the preceding key event applied.
+	h.heldKeys[code] = struct{}{}
+	return h.Keyboard.KeyDown(code)
+}
+
+func (h *Handler) keyUp(code uint16) error {
+	if err := h.Keyboard.KeyUp(code); err != nil {
+		return err
+	}
+	delete(h.heldKeys, code)
+	return nil
+}
+
+func (h *Handler) buttonDown(button uint16) error {
+	if h.heldButtons == nil {
+		h.heldButtons = make(map[uint16]struct{})
+	}
+	h.heldButtons[button] = struct{}{}
+	return h.Mouse.ButtonDown(button)
+}
+
+func (h *Handler) buttonUp(button uint16) error {
+	if err := h.Mouse.ButtonUp(button); err != nil {
+		return err
+	}
+	delete(h.heldButtons, button)
+	return nil
+}
+
+// ResetInput releases injected input and discards connection-scoped state.
+// Like HandlePacket, it must only be called by the receive-loop goroutine.
+// Failed releases remain tracked so a later reset can retry them.
+func (h *Handler) ResetInput() error {
+	h.pendingCtrl = false
+	h.pendingCtrlCode = 0
+	h.suppressCtrlUp = false
+	h.ActivatedAt = nil
+	h.inSeeded = false
+
+	return h.releaseHeldInput()
+}
+
+// releaseHeldInput lifts every injected key and button still held: the
+// handler's tracked set first, then a device-level sweep for anything the
+// uinput layer still has pressed that tracking missed (a key-down whose
+// injection failed halfway, say). Also drops any half-built AltGr chord so a
+// transition mid-chord can't inject a phantom Ctrl on the next keypress.
+func (h *Handler) releaseHeldInput() error {
+	h.pendingCtrl = false
+	h.suppressCtrlUp = false
+
+	var err error
+	for code := range h.heldKeys {
+		if releaseErr := h.keyUp(code); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("release key %d: %w", code, releaseErr))
+		}
+	}
+	for button := range h.heldButtons {
+		if releaseErr := h.buttonUp(button); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("release button %d: %w", button, releaseErr))
+		}
+	}
+	if h.Keyboard != nil {
+		if releaseErr := h.Keyboard.ReleaseAll(); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("release all keys: %w", releaseErr))
+		}
+	}
+	return err
 }
 
 func (h *Handler) keyCodeForPacket(kd protocol.KeyboardData) (uint16, bool) {
@@ -326,11 +401,11 @@ func (h *Handler) handlePendingCtrl(vk, flags int32, keyCode uint16, isUp bool) 
 		if isUp {
 			if h.pendingCtrl {
 				h.pendingCtrl = false
-				if err := h.Keyboard.KeyDown(keyCode); err != nil {
+				if err := h.keyDown(keyCode); err != nil {
 					slog.Error("keyboard input error", "err", err)
 					return true
 				}
-				if err := h.Keyboard.KeyUp(keyCode); err != nil {
+				if err := h.keyUp(keyCode); err != nil {
 					slog.Error("keyboard input error", "err", err)
 				}
 				return true

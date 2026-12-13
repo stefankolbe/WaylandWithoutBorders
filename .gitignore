@@ -28,3 +28,6 @@ Thumbs.db
 
 # Local reference clone of PowerToys (MWB protocol source) — never commit
 /PowerToys/
+
+# local knowledge-graph artifacts
+graphify-out/
