@@ -81,12 +81,20 @@ func TestParseHeader_HonoursCap(t *testing.T) {
 
 func TestIsInlinePayload(t *testing.T) {
 	for name, want := range map[string]bool{
-		"text":            true,
-		"textDATA":        true,
-		"image.png":       true,
-		"IMAGE_clip":      true,
+		// PowerToys sends exactly these names for oversized clipboard text
+		// and images (SocketStuff.SendClipboardData).
+		"text":  true,
+		"image": true,
+		"TEXT":  true,
+		"Image": true,
+		// Real files whose names merely start with those words must be
+		// staged to disk, not swallowed as clipboard payloads.
+		"textDATA":        false,
+		"image.png":       false,
+		"IMAGE_clip":      false,
 		"report.pdf":      false,
-		"my-text-file.md": false, // only a prefix counts
+		"my-text-file.md": false,
+		"text file.txt":   false,
 	} {
 		if got := IsInlinePayload(name); got != want {
 			t.Errorf("IsInlinePayload(%q) = %v, want %v", name, got, want)
@@ -349,6 +357,32 @@ func TestReceive_InlinePayloadStaysInMemory(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Errorf("inline payload created %d files on disk", len(entries))
+	}
+}
+
+// Regression: a prefix-based inline test hijacked real files whose names
+// merely start with "text" or "image" — an incoming image.png was fed to the
+// clipboard image pipeline and dropped. PowerToys marks inline payloads with
+// the exact names "text" and "image", so only those may match.
+func TestReceive_FileNamedLikeInlinePayloadIsStaged(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte("\x89PNG\r\n\x1a\nnot really a png")
+	for _, name := range []string{"image.png", "text-notes.txt", "TEXTFILE"} {
+		in := bytes.NewReader(wire(t, Header{Size: int64(len(body)), Name: name}, body))
+		res, err := Receive(in, dir, DefaultMaxSize)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if res.Inline != nil {
+			t.Errorf("%s: treated as inline clipboard payload, want a staged file", name)
+		}
+		got, err := os.ReadFile(res.Path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Errorf("%s: staged content = %q, want %q", name, got, body)
+		}
 	}
 }
 

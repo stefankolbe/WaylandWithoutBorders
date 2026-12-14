@@ -137,11 +137,17 @@ func ParseHeader(buf []byte, maxSize int64) (Header, error) {
 
 // IsInlinePayload reports whether a header names clipboard content rather than a
 // file. MWB reuses this same channel for large text and image clipboard
-// payloads, marking them with a name beginning "text" or "image", and expects
-// the receiver to keep those in memory instead of writing them to disk.
+// payloads and expects the receiver to keep those in memory instead of
+// writing them to disk.
+//
+// The match is exact because that is what the sender guarantees: PowerToys
+// writes the literal names "text" and "image" (SocketStuff.SendClipboardData),
+// never an extension or suffix. A prefix test would hijack real files whose
+// names merely start with those words — an incoming "image.png" would be
+// interpreted as clipboard bitmap data and lost.
 func IsInlinePayload(name string) bool {
 	lower := strings.ToLower(name)
-	return strings.HasPrefix(lower, "text") || strings.HasPrefix(lower, "image")
+	return lower == "text" || lower == "image"
 }
 
 // peerTransferError recognises the status headers emitted by PowerToys when a

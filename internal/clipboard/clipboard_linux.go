@@ -435,13 +435,13 @@ func (m *Manager) handleEnd(pkt *protocol.Packet) {
 
 // HandleFileChannelPayload applies oversized text/image content received over
 // the file channel. PowerToys uses the same compressed-text and raw-image
-// formats as the control channel; only the transport differs.
+// formats as the control channel; only the transport differs. The names are
+// the exact "text"/"image" markers filetransfer.IsInlinePayload matches on.
 func (m *Manager) HandleFileChannelPayload(name string, data []byte) {
-	lower := strings.ToLower(name)
-	switch {
-	case strings.HasPrefix(lower, "image"):
+	switch strings.ToLower(name) {
+	case "image":
 		m.handleRemoteData(data, true)
-	case strings.HasPrefix(lower, "text"):
+	case "text":
 		m.handleRemoteData(data, false)
 	default:
 		slog.Warn("unknown inline clipboard payload", "name", name, "bytes", len(data))
