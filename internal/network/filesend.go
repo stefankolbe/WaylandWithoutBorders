@@ -75,9 +75,9 @@ func (fs FileSender) Send(paths []string) error {
 	if err != nil {
 		return err
 	}
-	// A file channel ends at EOF. Do not use Conn.Close: it writes a stamped
-	// control-channel ByeBye packet, which is not part of this stream.
-	defer func() { _ = conn.raw.Close() }()
+	// A file channel ends at EOF. Conn.Close only closes the socket — no
+	// control-channel frame is written into this stream.
+	defer func() { _ = conn.Close() }()
 
 	w := &idleWriter{conn: conn.raw, w: conn.enc, timeout: fileWriteIdleTimeout}
 	return filetransfer.Send(w, path, fs.MaxSize)

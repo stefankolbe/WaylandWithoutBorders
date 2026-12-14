@@ -111,6 +111,7 @@ func TestSafeName_ContainsEscapes(t *testing.T) {
 		{`..\..\Windows\System32\evil.dll`, "evil.dll"},
 		{`C:\Users\me\Desktop\notes.txt`, "notes.txt"},
 		{"subdir/file.txt", "file.txt"},
+		{"a:b.txt", "a:b.txt"}, // a colon is a valid Linux filename character
 		{"....//....//escape.sh", "escape.sh"},
 		{".bashrc", "_.bashrc"}, // must not silently land as a dotfile
 	} {

@@ -432,12 +432,8 @@ func isLocalNetwork(ip net.IP) bool {
 // by the first packet it sends. The stream is positioned at the file header
 // when this is called, and the connection is closed once it returns.
 //
-// A real MWB peer opens these against the clipboard port, which ListenFileChannel
-// serves; the control listener keeps the same branch so that two Linux clients
-// still interoperate over a single port.
-//
-// A nil handler rejects file connections, which is the behaviour before file
-// transfer existed.
+// Only ListenFileChannel serves these: MWB peers open file channels against
+// the clipboard port, and the control listener never accepts one.
 type InboundFile func(c *Conn, push bool)
 
 // ListenAndAccept starts a TCP server on the given port and sends accepted
@@ -447,7 +443,7 @@ type InboundFile func(c *Conn, push bool)
 // allowedHost restricts inbound connections to the configured peer. Hostnames
 // are resolved once at listener startup; resolution failure disables inbound
 // connections while leaving the outbound retry path available.
-func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onFile InboundFile, stop chan struct{}) (chan *Conn, error) {
+func ListenAndAccept(port int, securityKey, machineName, allowedHost string, stop chan struct{}) (chan *Conn, error) {
 	connCh := make(chan *Conn, 1)
 	allowedIPs, resolveErr := resolveAllowedPeer(allowedHost)
 	if resolveErr != nil {
@@ -527,41 +523,13 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 					return
 				}
 
-				// The first packet decides what this connection is. It must be
-				// read before anything is sent: a file-sending peer reads our
-				// first packet as its header and aborts on an unexpected type.
+				// Only stamped control packets pass here; an unstamped file
+				// channel header fails magic validation and is rejected. File
+				// channels belong to the clipboard-port listener.
 				first, err := conn.RecvPacket()
 				if err != nil {
 					slog.Error("incoming first packet failed", "remote", raw.RemoteAddr(), "err", err)
 					warnMagicMismatch(err)
-					_ = raw.Close()
-					return
-				}
-
-				if first.Type == protocol.Clipboard || first.Type == protocol.ClipboardPush {
-					if onFile == nil {
-						slog.Debug("file transfer offered but no handler registered", "remote", raw.RemoteAddr())
-						_ = raw.Close()
-						return
-					}
-					// MWB's ShakeHand reads a 64-byte header from its peer in
-					// both roles, so a pushing Windows client sits in ReadEx
-					// until its 30s receive timeout unless this side answers,
-					// and then reports the channel as rejected. Mirror what MWB
-					// sends from the accepting side: a header naming us.
-					ack := &protocol.Packet{Type: protocol.ClipboardPush, Src: conn.MachineID}
-					ack.SetMachineName(machineName)
-					if err := conn.sendChannelHeader(ack); err != nil {
-						slog.Warn("file channel: could not acknowledge peer",
-							"remote", raw.RemoteAddr(), "err", err)
-						_ = raw.Close()
-						return
-					}
-
-					if err := raw.SetDeadline(time.Time{}); err != nil {
-						slog.Warn("clear file transfer deadline", "err", err)
-					}
-					onFile(conn, first.Type == protocol.ClipboardPush)
 					_ = raw.Close()
 					return
 				}

@@ -29,11 +29,11 @@ func SafeName(raw string) (string, error) {
 	// Windows peers send backslash paths; normalise before taking a basename.
 	name = strings.ReplaceAll(name, "\\", "/")
 
-	// Drop any drive letter such as "C:" that a Windows peer may prefix.
-	if len(name) >= 2 && name[1] == ':' {
-		name = name[2:]
-	}
-
+	// No drive-letter stripping here: the basename call below already reduces
+	// "C:/Users/me/notes.txt" to "notes.txt", and a bare "X:" prefix would eat
+	// the first two characters of legitimate Linux filenames — ':' is an
+	// ordinary character there, and Windows filenames cannot contain it, so a
+	// name with a colon can only come from a Linux peer.
 	name = filepath.Base(filepath.Clean("/" + name))
 
 	switch name {

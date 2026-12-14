@@ -64,6 +64,7 @@ func (m *Manager) HandleFileChannel(r io.Reader, maxSize int64) (*filetransfer.R
 	m.removeOtherStages(stageDir)
 	slog.Info("remote file staged on Linux clipboard",
 		"name", res.Name, "bytes", res.Size)
+	filetransfer.Notify(res)
 	return res, nil
 }
 

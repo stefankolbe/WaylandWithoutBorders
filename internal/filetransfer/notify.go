@@ -14,9 +14,9 @@ const notifyTimeout = 5 * time.Second
 
 // Notify tells the user a file arrived, using notify-send when it is present.
 //
-// Absence is not an error: the repo already treats xclip and xdotool the same
-// way, and a missing notification daemon should not make a working transfer
-// look like a failure.
+// Absence is not an error: the repo already treats missing clipboard helpers
+// (xclip, wl-clipboard) the same way, and a missing notification daemon
+// should not make a working transfer look like a failure.
 func Notify(res *Result) {
 	if res == nil || res.Path == "" {
 		return

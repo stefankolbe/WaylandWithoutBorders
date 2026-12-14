@@ -104,7 +104,7 @@ func TestFileChannel_ControlHandshakeStillWorks(t *testing.T) {
 	port := freePort(t)
 	stop := make(chan struct{})
 
-	connCh, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", nil, stop)
+	connCh, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,13 +131,13 @@ func TestFileChannel_ControlHandshakeStillWorks(t *testing.T) {
 	}
 }
 
-// With no handler registered the previous behaviour must hold: file
-// connections are closed rather than served.
-func TestFileChannel_NilHandlerRejects(t *testing.T) {
+// File channels dialed at the control port must be closed, not served: only
+// the clipboard-port listener accepts them.
+func TestFileChannel_ControlPortRejectsFileChannel(t *testing.T) {
 	port := freePort(t)
 	stop := make(chan struct{})
 
-	if _, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", nil, stop); err != nil {
+	if _, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", stop); err != nil {
 		t.Fatal(err)
 	}
 	defer close(stop)
@@ -158,6 +158,6 @@ func TestFileChannel_NilHandlerRejects(t *testing.T) {
 	_, _ = conn.Writer().Write(hdr)
 	buf := make([]byte, 1)
 	if _, err := conn.raw.Read(buf); err == nil {
-		t.Error("connection stayed open with no file handler registered")
+		t.Error("control port kept a file channel connection open")
 	}
 }
